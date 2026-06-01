@@ -23,6 +23,7 @@ import appeng.api.AEApi;
 import appeng.api.networking.IGridNode;
 import appeng.api.parts.CableRenderMode;
 import appeng.api.util.AEColor;
+import appeng.api.util.DimensionalCoord;
 import appeng.core.AEConfig;
 import appeng.core.AELog;
 import appeng.core.AppEng;
@@ -59,6 +60,14 @@ public class TickHandler {
     private final HashMap<Integer, PlayerColor> cliPlayerColors = new HashMap<>();
     private final HashMap<Integer, PlayerColor> srvPlayerColors = new HashMap<>();
     private CableRenderMode crm = CableRenderMode.STANDARD;
+
+    /** Hard cap on the wall-clock time AE2 spends ticking ME networks per server tick. */
+    private static final long MAX_GRID_UPDATE_MILLIS = 40;
+    /** Round-robin cursor over networks so no grid is starved when the budget is hit. */
+    private final Queue<Grid> pendingGridUpdates = new ArrayDeque<>();
+    /** Per-window accounting (ns) used only to point an admin at the heaviest base. */
+    private final Map<Grid, Long> diagGridNanos = new IdentityHashMap<>();
+    private int diagTicks = 0;
 
     public HashMap<Integer, PlayerColor> getPlayerColors() {
         if (Platform.isServer()) {
@@ -190,11 +199,31 @@ public class TickHandler {
                 }
             }
 
-            // tick networks.
+            // tick networks — time-boxed and round-robin. A single oversized or
+            // perpetually-booting network (e.g. a base whose chunks keep loading and
+            // unloading at a force-load boundary, which makes AE2 repath the whole grid
+            // every tick) must never be able to monopolise or freeze the server tick.
+            // This mirrors the 50 ms cap processQueue() already uses below and the
+            // crafting time budget used by the WORLD-tick branch above.
             this.getRepo().updateNetworks();
-            for (final Grid g : this.getRepo().networks) {
-                g.update();
+            if (this.pendingGridUpdates.isEmpty()) {
+                this.pendingGridUpdates.addAll(this.getRepo().networks);
             }
+            final Stopwatch gridStopwatch = Stopwatch.createStarted();
+            Grid g;
+            while ((g = this.pendingGridUpdates.poll()) != null) {
+                if (!this.getRepo().networks.contains(g)) {
+                    continue; // network was removed after being queued this round
+                }
+                final long start = System.nanoTime();
+                g.update();
+                this.diagGridNanos.merge(g, System.nanoTime() - start, Long::sum);
+
+                if (gridStopwatch.elapsed(TimeUnit.MILLISECONDS) > MAX_GRID_UPDATE_MILLIS) {
+                    break; // remaining grids tick next server tick, round-robin
+                }
+            }
+            this.reportHeaviestGrid();
 
             // cross world queue.
             this.processQueue(this.serverQueue, null);
@@ -206,6 +235,43 @@ public class TickHandler {
             final Queue<IWorldCallable<?>> queue = this.callQueue.get(world);
             this.processQueue(queue, world);
         }
+    }
+
+    /**
+     * Roughly every 100 server ticks (~5 s) log the ME network that consumed the most
+     * server-thread time, with the world + block coordinates of its pivot node, so the
+     * heaviest or perpetually-booting base can be located and fixed in-world.
+     */
+    private void reportHeaviestGrid() {
+        if (++this.diagTicks < 100) {
+            return;
+        }
+        this.diagTicks = 0;
+
+        Grid heaviest = null;
+        long heaviestNanos = -1L;
+        for (final Map.Entry<Grid, Long> e : this.diagGridNanos.entrySet()) {
+            if (e.getValue() > heaviestNanos) {
+                heaviestNanos = e.getValue();
+                heaviest = e.getKey();
+            }
+        }
+        this.diagGridNanos.clear();
+
+        // ignore anything that averages under ~1 ms/tick — only the real offenders matter
+        if (heaviest == null || heaviestNanos < 100_000_000L) {
+            return;
+        }
+
+        String loc = "unknown location";
+        final IGridNode pivot = heaviest.getPivot();
+        if (pivot != null && pivot.getGridBlock() != null && pivot.getGridBlock().getLocation() != null) {
+            final DimensionalCoord c = pivot.getGridBlock().getLocation();
+            loc = "dim " + c.getWorld().provider.getDimension() + " @ [" + c.x + ", " + c.y + ", " + c.z + "]";
+        }
+
+        AELog.info("[AE2-LAG] heaviest ME network over last 100 ticks: %.2f ms/tick avg, %d nodes, pivot %s",
+                heaviestNanos / 100.0D / 1_000_000.0D, heaviest.getNodes().size(), loc);
     }
 
     private void tickColors(final HashMap<Integer, PlayerColor> playerSet) {
